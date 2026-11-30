@@ -50,6 +50,9 @@ def load_integration():
         STATE_UNKNOWN="unknown",
         SERVICE_TURN_ON="turn_on",
         SERVICE_TURN_OFF="turn_off",
+        SERVICE_CLOSE_COVER="close_cover",
+        SERVICE_OPEN_COVER="open_cover",
+        SERVICE_SET_COVER_POSITION="set_cover_position",
     )
     module(
         "homeassistant.core",
@@ -86,6 +89,12 @@ def load_integration():
         "water_heater",
     ):
         module(f"offline_bemfa.sync_{name}")
+    module(
+        "homeassistant.components.cover",
+        ATTR_CURRENT_POSITION="current_position",
+        ATTR_POSITION="position",
+        DOMAIN="cover",
+    )
 
     with patch.dict(sys.modules, modules):
         spec = importlib.util.spec_from_file_location(
@@ -99,6 +108,7 @@ def load_integration():
             service=sys.modules["offline_bemfa.service"],
             tcp=sys.modules["offline_bemfa.tcp"],
             sync=sys.modules["offline_bemfa.sync"],
+            ha_modules=modules,
         )
 
 
@@ -187,6 +197,51 @@ class Device(CODE.sync.ControllableSync):
 
     def resolve_msg(self, msg):
         self.controls.append(msg)
+
+
+class CoverDevice(Device):
+    @staticmethod
+    def _get_topic_suffix():
+        return CODE.sync.TopicSuffix.COVER
+
+
+class CoverCommandTests(unittest.TestCase):
+    def setUp(self):
+        homeassistant_modules = patch.dict(sys.modules, CODE.ha_modules)
+        homeassistant_modules.start()
+        self.addCleanup(homeassistant_modules.stop)
+
+    def test_cover_command_uses_on_for_close_and_matching_position(self):
+        device = CoverDevice(None, "cover.test")
+        cases = [
+            ({"on": False, "v": 99}, {"current_position": 99}, "close_cover", {}),
+            ({"on": False, "v": 50}, {"current_position": 99}, "close_cover", {}),
+            ({"on": False}, {"current_position": 99}, "close_cover", {}),
+            ({"on": True, "v": 0}, {"current_position": 0}, "open_cover", {}),
+            ({"on": True, "v": 50}, {"current_position": 50}, "open_cover", {}),
+            ({"on": True}, {"current_position": 0}, "open_cover", {}),
+        ]
+        for payload, attributes, service, data in cases:
+            with self.subTest(payload=payload, attributes=attributes):
+                with patch.object(device, "_async_call_service") as call:
+                    self.assertTrue(device._resolve_json_msg(payload, attributes))
+                call.assert_called_once_with("cover", service, data)
+
+    def test_cover_command_uses_v_for_a_new_position(self):
+        device = CoverDevice(None, "cover.test")
+        cases = [
+            ({"on": True, "v": 50}, {"current_position": 0}),
+            ({"v": 50}, {"current_position": 0}),
+            ({"on": True, "v": 50}, {}),
+            ({"v": 50}, {}),
+        ]
+        for payload, attributes in cases:
+            with self.subTest(payload=payload, attributes=attributes):
+                with patch.object(device, "_async_call_service") as call:
+                    self.assertTrue(device._resolve_json_msg(payload, attributes))
+                call.assert_called_once_with(
+                    "cover", "set_cover_position", {"position": 50}
+                )
 
 
 class TcpTests(unittest.IsolatedAsyncioTestCase):
