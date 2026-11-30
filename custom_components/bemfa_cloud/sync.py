@@ -303,23 +303,32 @@ class ControllableSync(Sync):
             return True
 
         if suffix == TopicSuffix.COVER:
-            from homeassistant.components.cover import ATTR_POSITION, DOMAIN
+            from homeassistant.components.cover import (
+                ATTR_CURRENT_POSITION,
+                ATTR_POSITION,
+                DOMAIN,
+            )
             from homeassistant.const import (
                 SERVICE_CLOSE_COVER,
                 SERVICE_OPEN_COVER,
                 SERVICE_SET_COVER_POSITION,
             )
 
+            if payload.get("on") is False:
+                self._async_call_service(DOMAIN, SERVICE_CLOSE_COVER, {})
+                return True
+
+            # Bemfa may echo the reported position in v for an open command.
             if "v" in payload:
-                self._async_call_service(
-                    DOMAIN, SERVICE_SET_COVER_POSITION, {ATTR_POSITION: _to_int(payload["v"])}
-                )
-            else:
-                self._async_call_service(
-                    DOMAIN,
-                    SERVICE_OPEN_COVER if payload.get("on", True) else SERVICE_CLOSE_COVER,
-                    {},
-                )
+                target = _to_int(payload["v"])
+                current = attributes.get(ATTR_CURRENT_POSITION)
+                if current is None or target != _to_int(current):
+                    self._async_call_service(
+                        DOMAIN, SERVICE_SET_COVER_POSITION, {ATTR_POSITION: target}
+                    )
+                    return True
+
+            self._async_call_service(DOMAIN, SERVICE_OPEN_COVER, {})
             return True
 
         if suffix in (TopicSuffix.CLIMATE, TopicSuffix.THERMOSTAT):
