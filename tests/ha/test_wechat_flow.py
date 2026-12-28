@@ -5,19 +5,22 @@ Run from a checkout with HA installed: python -m unittest discover -s tests/ha -
 
 import asyncio
 import base64
-from pathlib import Path
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from homeassistant.core import HomeAssistant
-from custom_components.bemfa_cloud.config_flow import ConfigFlow
-from custom_components.bemfa_cloud.const import WECHAT_LOGIN_POLL_URL, WECHAT_SESSION_URL
 
+from custom_components.bemfa_cloud.config_flow import ConfigFlow
+from custom_components.bemfa_cloud.const import (
+    WECHAT_LOGIN_POLL_URL,
+    WECHAT_SESSION_URL,
+)
 
 UID = "0123456789abcdef" * 2
 ENCODED_UID = base64.b64encode(UID.encode()).decode()

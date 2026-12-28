@@ -9,7 +9,6 @@ from homeassistant.helpers import config_entry_oauth2_flow
 from .const import (
     OAUTH_AUTHORIZE_URL,
     OAUTH_CLIENT_ID,
-    OAUTH_CLIENT_SECRET,
     OAUTH_TOKEN_URL,
 )
 

@@ -1,18 +1,22 @@
 """Support for syncing Home Assistant water heaters to Bemfa Cloud."""
+
 from __future__ import annotations
 
 from typing import Any
 
 from homeassistant.components.water_heater import (
     ATTR_CURRENT_TEMPERATURE,
-    ATTR_OPERATION_MODE,
     DOMAIN,
 )
 from homeassistant.const import ATTR_TEMPERATURE, STATE_OFF
 
 from .const import TopicSuffix
-from .sync import SYNC_TYPES, ControllableSync, UNPUBLISHABLE_STATES
-from .utils import has_key
+from .sync import (
+    SYNC_TYPES,
+    UNPUBLISHABLE_STATES,
+    ControllableSync,
+    temperature_celsius,
+)
 
 
 @SYNC_TYPES.register("water_heater")
@@ -38,12 +42,12 @@ class WaterHeater(ControllableSync):
 
         attributes = state.attributes
         payload: dict[str, Any] = {"on": state.state != STATE_OFF}
-        if has_key(attributes, ATTR_TEMPERATURE) or has_key(
-            attributes, ATTR_CURRENT_TEMPERATURE
-        ):
-            payload["t"] = round(
-                attributes.get(ATTR_TEMPERATURE, attributes.get(ATTR_CURRENT_TEMPERATURE))
+        for field, attr in (("t", ATTR_TEMPERATURE), ("ct", ATTR_CURRENT_TEMPERATURE)):
+            value = temperature_celsius(
+                attributes.get(attr), self._hass.config.units.temperature_unit
             )
-        if has_key(attributes, ATTR_OPERATION_MODE):
-            payload["mode"] = attributes[ATTR_OPERATION_MODE]
+            if value is not None and 0 <= value <= 100:
+                payload[field] = round(value, 1)
+        if isinstance(attributes.get("heating"), bool):
+            payload["heating"] = attributes["heating"]
         return payload

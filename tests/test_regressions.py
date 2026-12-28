@@ -86,6 +86,7 @@ def load_integration():
         "light",
         "sensor",
         "switch",
+        "tv",
         "water_heater",
     ):
         module(f"offline_bemfa.sync_{name}")
@@ -151,6 +152,7 @@ class Writer:
         self.closed = False
         self.fail = fail
         self.gate = None
+        self.ack = None
         self.written = asyncio.Event()
 
     def write(self, raw):
@@ -162,6 +164,8 @@ class Writer:
             await self.gate.wait()
         if self.fail:
             raise ConnectionError("simulated write failure")
+        if self.ack and self.messages[-1]["cmd"] == 2:
+            self.ack({"cmd": 2, "res": 1, "opid": self.messages[-1]["opid"]})
 
     def is_closing(self):
         return self.closed
@@ -195,8 +199,9 @@ class Device(CODE.sync.ControllableSync):
     def _generate_msg_payload(self):
         return self.payload.copy()
 
-    def resolve_msg(self, msg):
+    def resolve_msg(self, msg, channel=None):
         self.controls.append(msg)
+        return True
 
 
 class CoverDevice(Device):
@@ -290,6 +295,7 @@ class TcpTests(unittest.IsolatedAsyncioTestCase):
         self.device = Device(self.hass)
         self.tcp._topic_to_sync[self.device.topic] = self.device
         self.writer = Writer()
+        self.writer.ack = self.tcp._handle_payload
         self.tcp._writer = self.writer
 
     async def asyncTearDown(self):
@@ -306,6 +312,252 @@ class TcpTests(unittest.IsolatedAsyncioTestCase):
 
     async def flush(self):
         await asyncio.gather(*list(self.tcp._publish_tasks.values()))
+
+    def control(self, device, msg, **fields):
+        self.tcp._handle_payload(
+            {"cmd": 2, "uid": "offline", "topics": [device.topic], "msg": msg, **fields}
+        )
+
+    def ack(self, index, res=1, **fields):
+        self.tcp._handle_payload(
+            {
+                "cmd": 2,
+                "res": res,
+                "opid": self.writer.messages[index]["opid"],
+                **fields,
+            }
+        )
+
+    async def test_control_envelope_filters_before_dispatch_and_feedback(self):
+        for invalid in (
+            None,
+            1,
+            [],
+            {},
+            "text",
+            {"topics": [self.device.topic], "msg": {}},
+        ):
+            self.tcp._handle_payload(invalid)
+        for fields in (
+            {"uid": "other"},
+            {"uid": None},
+            {"cmd": 3},
+            {"cmd": 9},
+            {"cmd": 7},
+            {"cmd": 2.0},
+            {"res": 1},
+            {"topics": [None]},
+            {"topics": self.device.topic},
+            {"topics": ["other"]},
+            {"items": []},
+            {"get": "auto"},
+            {"flow": "up"},
+            {"channel": "property"},
+            {"flow": "down"},
+            {"flow": "up", "channel": "property", "kind": "state"},
+            {"flow": "up", "channel": "action", "kind": "result", "opid": "ok"},
+            {"flow": "up", "channel": "property"},
+            {"flow": "up", "channel": "event"},
+            {"flow": "down", "channel": "event"},
+            {"flow": "down", "channel": "other"},
+            {"flow": "down", "channel": "property", "kind": "state"},
+            {"kind": "result"},
+            {"kind": None},
+            {"kind": ""},
+            {"flow": False},
+            {"opid": ""},
+            {"opid": "has space"},
+            {"opid": "中" * 22},
+            {"opid": 1},
+            {"opid": None},
+            {"opid": "\ud800"},
+        ):
+            self.control(self.device, {"on": True}, **fields)
+        self.assertFalse(self.device.controls)
+        self.assertFalse(self.tcp._publish_tasks)
+        for fields in (
+            {},
+            {"flow": None, "channel": "", "opid": "中" * 21},
+            {"flow": "down", "channel": "property", "opid": "x" * 64},
+            {"flow": "down", "channel": "action"},
+        ):
+            self.control(self.device, {"on": True}, **fields)
+        self.assertEqual(self.device.controls, [{"on": True}] * 4)
+
+    async def test_multi_topic_frames_only_dispatch_an_unambiguous_subscription(self):
+        other = Device(self.hass, "climate.second")
+        self.tcp._topic_to_sync[other.topic] = other
+        for topics in ([self.device.topic, other.topic], [other.topic] * 2):
+            for _ in range(2):
+                self.control(self.device, {"on": True}, topics=topics)
+        self.assertFalse(self.device.controls or other.controls)
+        self.assertFalse(self.tcp._publish_tasks)
+        self.control(other, {"t": 22}, topics=[], topic=f" ,notlocal, {other.topic} ")
+        self.control(
+            other, {"t": 23}, topics=["other", other.topic], topic=self.device.topic
+        )
+        self.assertEqual(other.controls, [{"t": 22}, {"t": 23}])
+        self.assertFalse(self.device.controls)
+
+    async def test_v2_bytes_limits_and_invalid_states_do_not_drop_peers(self):
+        devices = []
+        for size in (256, 257, 300, 1024, 1025):
+            device = Device(self.hass, f"sensor.size{size}")
+            device.payload = {"text": '温度🌡"\n'}
+            prefix = json.dumps(
+                device.payload, ensure_ascii=False, separators=(",", ":")
+            )
+            device.payload["text"] += "a" * (size - len(prefix.encode()))
+            devices.append(device)
+        invalid = Device(self.hass, "sensor.invalid")
+        invalid.payload = {"t": float("nan")}
+        devices.extend([invalid, Device(self.hass, "中" * 17)])
+        self.tcp._topic_to_sync = {d.topic: d for d in devices}
+        with self.assertLogs(CODE.tcp.LOGGER, level="WARNING"):
+            await self.tcp._publish_all()
+        self.assertEqual(len(self.writer.messages), 1)
+        batch = self.writer.messages[0]
+        self.assertEqual(
+            [
+                len(
+                    json.dumps(
+                        i["msg"], ensure_ascii=False, separators=(",", ":")
+                    ).encode()
+                )
+                for i in batch["items"]
+            ],
+            [256, 257, 300, 1024],
+        )
+        self.assertEqual(set(self.tcp._last_published), {d.topic for d in devices[:4]})
+        await self.tcp._close_writer()
+        self.tcp._writer = self.writer = Writer()
+        await self.tcp.async_publish_sync(devices[3])
+        with self.assertLogs(CODE.tcp.LOGGER, level="WARNING"):
+            await self.tcp.async_publish_sync(devices[4])
+        self.assertEqual([m["msg"] for m in self.writer.messages], [devices[3].payload])
+
+    async def test_only_matching_acks_accept_state_and_queued_changes_use_live_value(
+        self,
+    ):
+        self.writer.ack = None
+        await self.tcp._publish_all()
+        self.assertFalse(self.tcp._last_published)
+        for fields in (
+            {"uid": "other"},
+            {"opid": "other"},
+            {"res": True},
+            {"msg": {"on": True}},
+            {"kind": "result"},
+            {"topics": [self.device.topic]},
+        ):
+            self.ack(0, **fields)
+        self.assertFalse(self.tcp._last_published)
+        for t in (25, 26):
+            self.device.payload["t"] = t
+            await self.tcp._publish_all()
+        self.ack(0)
+        self.assertEqual(len(self.writer.messages), 1)
+        self.assertTrue(self.tcp._last_published)
+        for t in (20, 19, 26):
+            self.device.payload["t"] = t
+            await self.tcp._publish_all()
+        self.assertEqual(len(self.writer.messages), 2)
+        self.ack(1)
+        self.assertEqual([m["msg"]["t"] for m in self.writer.messages], [26, 20, 26])
+        self.ack(2)
+        self.ack(1, 0)
+        await self.tcp._publish_all()
+        self.assertEqual(len(self.writer.messages), 3)
+        self.assertFalse(self.tcp._pending or self.tcp._retry_timers)
+
+    async def test_rejected_batch_retries_each_latest_state_without_replaying_control(
+        self,
+    ):
+        self.writer.ack = None
+        other = Device(self.hass, "climate.other")
+        self.tcp._topic_to_sync[other.topic] = other
+        self.control(self.device, {"on": True})
+        await self.tcp._publish_all()
+        with patch.object(CODE.tcp, "RETRY_DELAYS", (0.001, 0.001)):
+            self.ack(0, 0, retry_after_ms=30)
+            self.device.payload["t"] = 21
+            await self.tcp._publish_all()
+            self.assertEqual(len(self.writer.messages), 1)
+            self.assertFalse(self.tcp._last_published)
+            await asyncio.sleep(0.06)
+            self.assertEqual(len(self.writer.messages), 3)
+            self.assertCountEqual(
+                [m["msg"]["t"] for m in self.writer.messages[1:]], [21, 26]
+            )
+            self.ack(2)
+            self.ack(1)
+            self.ack(0, 0)
+            self.assertEqual(len(self.tcp._last_published), 2)
+            self.assertEqual(self.device.controls, [{"on": True}])
+            self.assertFalse(self.tcp._retry_timers)
+
+    async def test_timeouts_stop_at_retry_budget_and_allow_future_updates(self):
+        self.writer.ack = None
+        with (
+            patch.object(CODE.tcp, "ACK_TIMEOUT", 0.005),
+            patch.object(CODE.tcp, "RETRY_DELAYS", (0.001, 0.001)),
+            self.assertLogs(CODE.tcp.LOGGER, level="WARNING"),
+        ):
+            await self.tcp._publish_all()
+            await asyncio.sleep(0.09)
+        self.assertEqual(len(self.writer.messages), 3)
+        self.assertEqual(len({m["opid"] for m in self.writer.messages}), 3)
+        self.ack(1)
+        self.assertFalse(
+            self.tcp._pending or self.tcp._retry_timers or self.tcp._last_published
+        )
+        await self.event()
+        await self.flush()
+        self.assertEqual(len(self.writer.messages), 3)
+        self.device.payload["t"] = 22
+        await self.event()
+        await self.flush()
+        self.assertEqual(len(self.writer.messages), 4)
+
+    async def test_bounded_initial_sync_resumes_after_out_of_order_acks(self):
+        self.writer.ack = None
+        devices = [Device(self.hass, f"climate.d{i}") for i in range(52)]
+        self.tcp._topic_to_sync = {d.topic: d for d in devices}
+        with patch.object(CODE.tcp, "MAX_IN_FLIGHT", 2):
+            await self.tcp._publish_all()
+            self.assertEqual(len(self.writer.messages), 2)
+            self.ack(1)
+            self.ack(0)
+            self.assertEqual(len(self.writer.messages), 4)
+            self.ack(2)
+            self.ack(3)
+        self.assertEqual(len(self.tcp._last_published), 52)
+        self.assertFalse(self.tcp._pending or self.tcp._queued)
+
+    async def test_rebinding_disconnect_and_stop_invalidate_pending_acks_and_retries(
+        self,
+    ):
+        self.writer.ack = None
+        await self.tcp._publish_all()
+        other = Device(self.hass)
+        await self.tcp.async_add_sync(other)
+        self.ack(0)
+        self.assertFalse(self.tcp._last_published)
+        self.assertEqual(len(self.tcp._pending), 1)
+        await self.tcp._close_writer()
+        self.tcp._writer = Writer()
+        await self.tcp._publish_all()
+        self.ack(2)
+        self.assertFalse(self.tcp._last_published)
+        self.tcp._handle_payload(
+            {"cmd": 2, "res": 0, "opid": self.tcp._writer.messages[0]["opid"]}
+        )
+        timer = self.tcp._retry_timers[other.topic]
+        await self.tcp.async_stop()
+        self.assertTrue(timer.cancelled())
+        self.assertFalse(
+            self.tcp._pending or self.tcp._queued or self.tcp._retry_timers
+        )
 
     async def test_identical_attribute_events_do_not_send_and_effective_changes_do(
         self,
@@ -351,10 +603,8 @@ class TcpTests(unittest.IsolatedAsyncioTestCase):
         other = Device(self.hass, "climate.other")
         self.tcp._topic_to_sync[other.topic] = other
         for temperature in range(20):
-            self.tcp._handle_payload(
-                {"topics": [self.device.topic], "msg": {"t": temperature}}
-            )
-        self.tcp._handle_payload({"topics": [other.topic], "msg": {"t": 12}})
+            self.control(self.device, {"t": temperature})
+        self.control(other, {"t": 12})
         await self.event()
         self.assertEqual(len(self.tcp._publish_tasks), 2)
         self.assertEqual(len(self.device.controls), 20)
@@ -397,18 +647,22 @@ class TcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.writer.messages[1]["topics"], [devices[-1].topic])
         self.assertTrue(all(message["cmd"] == 2 for message in self.writer.messages))
         self.assertTrue(all(message["mode"] == 3 for message in self.writer.messages))
+        for message in self.writer.messages:
+            self.assertEqual(message["flow"], "up")
+            self.assertEqual(message["channel"], "property")
+            self.assertEqual(message["kind"], "state")
+            self.assertTrue(1 <= len(message["opid"].encode()) <= 64)
+            for item in message.get("items", []):
+                self.assertEqual(set(item), {"topic", "msg"})
         self.assertEqual(
-            {
-                item["topic"]
-                for item in self.writer.messages[0]["items"]
-            }
+            {item["topic"] for item in self.writer.messages[0]["items"]}
             | set(self.writer.messages[1]["topics"]),
             {device.topic for device in devices},
         )
 
     async def test_oversized_state_is_not_put_into_a_batch(self):
         oversized = Device(self.hass, "climate.oversized")
-        oversized.payload["text"] = "x" * 300
+        oversized.payload["text"] = "x" * 1025
         self.tcp._topic_to_sync = {
             oversized.topic: oversized,
             self.device.topic: self.device,
@@ -419,7 +673,7 @@ class TcpTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(self.writer.messages), 1)
         self.assertEqual(self.writer.messages[0]["topics"], [self.device.topic])
-        self.assertIn("message exceeds 256 bytes", "\n".join(logs.output))
+        self.assertIn("message exceeds 1024 bytes", "\n".join(logs.output))
 
     async def test_simultaneous_state_events_share_batch_reports(self):
         devices = [Device(self.hass, f"climate.device_{index}") for index in range(3)]
@@ -448,7 +702,7 @@ class TcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([msg["msg"]["t"] for msg in self.writer.messages], [26, 30])
 
     async def test_remove_and_stop_cancel_pending_feedback_and_reject_late_events(self):
-        self.tcp._handle_payload({"topics": [self.device.topic], "msg": {"t": 18}})
+        self.control(self.device, {"t": 18})
         await self.tcp.async_remove_sync(self.device.topic)
         self.tcp._writer = Writer()
         await asyncio.sleep(0.04)
@@ -456,11 +710,11 @@ class TcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.tcp._publish_tasks)
         other = Device(self.hass, "climate.other")
         self.tcp._topic_to_sync[other.topic] = other
-        self.tcp._handle_payload({"topics": [other.topic], "msg": {"t": 20}})
+        self.control(other, {"t": 20})
         writer = self.tcp._writer
         await self.tcp.async_stop()
         await self.event(other)
-        self.tcp._handle_payload({"topics": [other.topic], "msg": {"t": 21}})
+        self.control(other, {"t": 21})
         await self.tcp.async_add_sync(other)
         await asyncio.sleep(0.04)
         self.assertFalse(writer.messages)
@@ -485,6 +739,100 @@ class TcpTests(unittest.IsolatedAsyncioTestCase):
         await self.tcp.async_stop()
         self.assertEqual(executed, ["first"])
         self.assertFalse(self.device._control_tasks)
+
+    async def test_busy_incoming_stream_does_not_starve_heartbeats(self):
+        reader = asyncio.StreamReader()
+
+        async def traffic():
+            for _ in range(15):
+                reader.feed_data(b'{"cmd":7,"res":1}\n')
+                await asyncio.sleep(0.005)
+            reader.feed_eof()
+
+        with patch.object(CODE.tcp, "TCP_PING_INTERVAL", 0.02):
+            task = asyncio.create_task(traffic())
+            with self.assertRaises(ConnectionError):
+                await self.tcp._read_loop(reader)
+            await task
+        self.assertTrue(any(m["cmd"] == 7 for m in self.writer.messages))
+
+    async def test_malformed_json_never_dispatches_a_partial_control(self):
+        reader = asyncio.StreamReader()
+        head = b'{"cmd":2,"uid":"offline","topics":["climatetest"],'
+        for body in (
+            b'"flow":"up","flow":"down","channel":"property","msg":{"on":true}',
+            b'"msg":{"on":true,"on":false}',
+            b'"msg":{"t":NaN}',
+        ):
+            reader.feed_data(head + body + b"}\n")
+        reader.feed_data(head + b'"msg":{"on":true}}\n')
+        reader.feed_eof()
+        with self.assertRaises(ConnectionError):
+            await self.tcp._read_loop(reader)
+        self.assertEqual(self.device.controls, [{"on": True}])
+
+    async def test_silent_connection_is_detected_after_unanswered_ping(self):
+        with (
+            patch.object(CODE.tcp, "TCP_PING_INTERVAL", 0.01),
+            self.assertRaisesRegex(ConnectionError, "heartbeat timed out"),
+        ):
+            await asyncio.wait_for(self.tcp._read_loop(asyncio.StreamReader()), 0.5)
+        self.assertEqual(self.writer.messages, [{"cmd": 7, "uid": "offline"}])
+
+    async def test_rejected_subscription_recovers_other_topics_only_once(self):
+        second = Device(self.hass, "climate.after")
+        self.tcp._topic_to_sync[second.topic] = second
+        await self.tcp.async_subscribe_all()
+        failure = {"cmd": 1, "res": 0}
+        self.tcp._handle_payload({**failure, "uid": "other"})
+        self.tcp._handle_payload({"cmd": 1, "res": 1})
+        self.assertEqual(len(self.writer.messages), 1)
+        with self.assertLogs(CODE.tcp.LOGGER, level="WARNING"):
+            for _ in range(2):
+                self.tcp._handle_payload(failure)
+            await self.tcp._subscription_task
+            self.tcp._handle_payload(failure)
+        both = [self.device.topic, second.topic]
+        self.assertEqual(
+            [m["topics"] for m in self.writer.messages], [both, [both[0]], [both[1]]]
+        )
+        self.assertTrue(
+            all(m["cmd"] == 1 and m["mode"] == 0 for m in self.writer.messages)
+        )
+        self.assertFalse(self.device.controls or second.controls)
+        await self.tcp.async_subscribe_all()
+        self.assertEqual(
+            [m["topics"] for m in self.writer.messages[3:]], [[both[0]], [both[1]]]
+        )
+        await self.tcp._close_writer()
+        replacement = self.tcp._writer = Writer()
+        await self.tcp.async_subscribe_all()
+        self.assertEqual([m["topics"] for m in replacement.messages], [both])
+
+    async def test_subscription_recovery_stops_with_its_connection(self):
+        other = Device(self.hass, "climate.after")
+        self.tcp._topic_to_sync[other.topic] = other
+        self.writer.gate = asyncio.Event()
+        with self.assertLogs(CODE.tcp.LOGGER, level="WARNING"):
+            self.tcp._handle_payload({"cmd": 1, "res": 0})
+            await asyncio.wait_for(self.writer.written.wait(), 0.5)
+        task = self.tcp._subscription_task
+        await self.tcp._close_writer()
+        self.assertTrue(task.done())
+        self.assertEqual(len(self.writer.messages), 1)
+        self.assertIsNone(self.tcp._subscription_task)
+
+    async def test_old_subscribe_completion_does_not_close_new_writer(self):
+        self.writer.gate = asyncio.Event()
+        task = asyncio.create_task(self.tcp.async_subscribe_all())
+        await self.writer.written.wait()
+        await self.tcp._close_writer()
+        replacement = Writer()
+        self.tcp._writer = replacement
+        self.writer.gate.set()
+        self.assertFalse(await task)
+        self.assertIs(self.tcp._writer, replacement)
+        self.assertFalse(replacement.closed)
 
     async def test_certificate_failure_retries_tls_without_plaintext_fallback(self):
         await self.tcp.async_stop()
@@ -645,7 +993,12 @@ class TcpTests(unittest.IsolatedAsyncioTestCase):
             peers.append(writer)
             try:
                 while raw := await reader.readline():
-                    await received.put(json.loads(raw))
+                    frame = json.loads(raw)
+                    if frame["cmd"] == 2:
+                        ack = {"cmd": 2, "res": 1, "opid": frame["opid"]}
+                        writer.write(json.dumps(ack).encode() + b"\n")
+                        await writer.drain()
+                    await received.put(frame)
             finally:
                 writer.close()
                 try:
@@ -695,6 +1048,13 @@ class TcpTests(unittest.IsolatedAsyncioTestCase):
                     ]
                     states = [msg for msg in messages if msg["cmd"] == 2]
                     self.assertEqual(len(states), 1)
+                    self.assertEqual(messages[0]["cmd"], 1)
+                    self.assertNotIn("flow", messages[0])
+                    self.assertEqual(states[0]["kind"], "state")
+                    async with asyncio.timeout(1):
+                        while self.tcp._pending:
+                            await asyncio.sleep(0.001)
+                    self.assertEqual(len(self.tcp._last_published), 2)
                     self.assertCountEqual(
                         [item["topic"] for item in states[0]["items"]],
                         [first.topic, second.topic],
@@ -788,8 +1148,10 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         class Entry:
             entry_id = "test"
-            data = {}
-            options = {}
+
+            def __init__(self):
+                self.data = {}
+                self.options = {}
 
             def add_update_listener(self, listener):
                 listeners.append(listener)

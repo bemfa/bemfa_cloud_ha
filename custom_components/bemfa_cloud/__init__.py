@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.components import persistent_notification
-
-from .const import DOMAIN, OPTIONS_CONFIG
-from .service import BemfaCloudService
 
 from . import (  # noqa: F401
     sync_binary_sensor,
@@ -17,8 +14,11 @@ from . import (  # noqa: F401
     sync_light,
     sync_sensor,
     sync_switch,
+    sync_tv,
     sync_water_heater,
 )
+from .const import DOMAIN, OPTIONS_CONFIG
+from .service import BemfaCloudService
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -54,7 +54,9 @@ async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     await hass.config_entries.async_reload(entry.entry_id)
 
 
-def _async_update_next_step_notification(hass: HomeAssistant, entry: ConfigEntry) -> None:
+def _async_update_next_step_notification(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> None:
     """Remind users to configure syncs after adding an account."""
 
     notification_id = f"{DOMAIN}_{entry.entry_id}_next_step"

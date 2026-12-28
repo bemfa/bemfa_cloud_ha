@@ -1,9 +1,9 @@
 """Support for bemfa service."""
 
-
-from homeassistant.const import STATE_ON
-from homeassistant.core import HomeAssistant
 from homeassistant.components.binary_sensor import DOMAIN
+from homeassistant.const import STATE_OFF, STATE_ON
+from homeassistant.core import HomeAssistant
+
 from .const import TopicSuffix
 from .sync import SYNC_TYPES, Sync
 
@@ -32,7 +32,7 @@ class BinarySensor(Sync):
 
     def _generate_msg_payload(self) -> dict[str, bool]:
         state = self._hass.states.get(self._entity_id)
-        if state is None:
+        if state is None or state.state not in (STATE_ON, STATE_OFF):
             return {}
 
         return {"on": state.state == STATE_ON}

@@ -18,6 +18,7 @@ known_devices.yaml
 # Local environment
 .env
 .env.*
+/tmp/
 
 # OS/editor
 .DS_Store

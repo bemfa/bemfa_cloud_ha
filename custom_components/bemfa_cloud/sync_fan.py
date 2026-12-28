@@ -1,18 +1,21 @@
 """Support for bemfa service."""
+
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
+
 from homeassistant.components.fan import (
+    ATTR_OSCILLATING,
     ATTR_PERCENTAGE,
     ATTR_PERCENTAGE_STEP,
-    ATTR_PRESET_MODE,
     DOMAIN,
 )
 from homeassistant.const import ATTR_DEVICE_CLASS, STATE_ON
+
 from .const import TopicSuffix
-from .utils import has_key
-from .sync import SYNC_TYPES, ControllableSync, UNPUBLISHABLE_STATES
+from .sync import SYNC_TYPES, UNPUBLISHABLE_STATES, ControllableSync, fan_levels
 
 
 @SYNC_TYPES.register("fan")
@@ -48,21 +51,23 @@ class Fan(ControllableSync):
         payload: dict[str, Any] = {"on": state.state == STATE_ON}
         if speed := self._fan_speed_value(state.attributes):
             payload["v"] = speed
+        oscillating = state.attributes.get(ATTR_OSCILLATING)
+        if isinstance(oscillating, bool):
+            payload["l2r"] = 360 if oscillating else 0
         return payload
 
     @staticmethod
     def _fan_speed_value(attributes: Mapping[str, Any]) -> int | None:
         """Return Bemfa fan speed value in the supported 1-5 range."""
-        if not has_key(attributes, ATTR_PERCENTAGE) or not has_key(
-            attributes, ATTR_PERCENTAGE_STEP
+        percentage = attributes.get(ATTR_PERCENTAGE)
+        levels = fan_levels(attributes.get(ATTR_PERCENTAGE_STEP))
+        if (
+            not levels
+            or type(percentage) not in (int, float)
+            or not 0 < percentage <= 100
         ):
             return None
-
-        percentage_step = attributes[ATTR_PERCENTAGE_STEP]
-        if not percentage_step:
-            return None
-
-        return min(max(round(attributes[ATTR_PERCENTAGE] / percentage_step), 1), 5)
+        return max(1, round(percentage * levels / 100))
 
 
 @SYNC_TYPES.register("air_purifier")
@@ -92,6 +97,19 @@ class AirPurifier(Fan):
             return {}
 
         payload: dict[str, Any] = {"on": state.state == STATE_ON}
-        if has_key(state.attributes, ATTR_PRESET_MODE):
-            payload["mode"] = state.attributes[ATTR_PRESET_MODE]
+        attrs = state.attributes
+        percentage = attrs.get(ATTR_PERCENTAGE)
+        if type(percentage) in (int, float) and 0 <= percentage <= 100:
+            payload["p"] = round(percentage, 1)
+            payload["v"] = math.ceil(payload["p"] / 20)
+        for key, allowed in (
+            ("aq", ("good", "fair", "poor", "very_poor", "severe", "unknown")),
+            ("filter", ("clean", "dirty", "needs_replacement", "unknown")),
+            ("life_state", ("new", "good", "replace_soon", "replace_now", "unknown")),
+        ):
+            if attrs.get(key) in allowed:
+                payload[key] = attrs[key]
+        life = attrs.get("life")
+        if type(life) is int and 0 <= life <= 100:
+            payload["life"] = life
         return payload
