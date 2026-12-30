@@ -1,13 +1,15 @@
 """Support for bemfa service."""
+
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
-import json
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Coroutine, Mapping
-import hashlib
 from typing import Any
+
 import voluptuous as vol
 from homeassistant.const import ATTR_ENTITY_ID, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
@@ -33,10 +35,22 @@ from .const import (
     TOPIC_PREFIX,
     TopicSuffix,
 )
+from .protocol import decode_json
 
 _LOGGING = logging.getLogger(__name__)
 UNPUBLISHABLE_STATES = {STATE_UNAVAILABLE, STATE_UNKNOWN}
 
+CLIMATE_FAN_CONFIG_KEYS = {
+    0: OPTIONS_FAN_SPEED_0_VALUE,
+    1: OPTIONS_FAN_SPEED_1_VALUE,
+    2: OPTIONS_FAN_SPEED_2_VALUE,
+    3: OPTIONS_FAN_SPEED_3_VALUE,
+    4: OPTIONS_FAN_SPEED_4_VALUE,
+    5: OPTIONS_FAN_SPEED_5_VALUE,
+    7: OPTIONS_FAN_SPEED_7_VALUE,
+    8: OPTIONS_FAN_SPEED_8_VALUE,
+    9: OPTIONS_FAN_SPEED_9_VALUE,
+}
 CLIMATE_SWING_CONFIG_KEYS = [
     OPTIONS_SWING_OFF_VALUE,
     OPTIONS_SWING_HORIZONTAL_VALUE,
@@ -44,6 +58,19 @@ CLIMATE_SWING_CONFIG_KEYS = [
     OPTIONS_SWING_BOTH_VALUE,
 ]
 CLIMATE_SWING_VALUES = [(0, 0), (1, 0), (0, 1), (1, 1)]
+
+_CLIMATE_FIELDS = {"on", "mode", "t", "fan", "v", "l2r", "u2d"}
+_CONTROL_FIELDS = {
+    TopicSuffix.OUTLET: {"on"},
+    TopicSuffix.SWITCH: {"on"},
+    TopicSuffix.LIGHT: {"on", "bri", "tv", "r", "g", "b"},
+    TopicSuffix.FAN: {"on", "v", "l2r"},
+    TopicSuffix.COVER: {"on", "v", "pause"},
+    TopicSuffix.CLIMATE: _CLIMATE_FIELDS,
+    TopicSuffix.THERMOSTAT: _CLIMATE_FIELDS,
+    TopicSuffix.WATER_HEATER: {"on", "t", "mode"},
+    TopicSuffix.AIR_PURIFIER: {"on", "mode", "p", "v"},
+}
 
 
 class Sync(ABC):
@@ -183,8 +210,8 @@ class Sync(ABC):
         if isinstance(msg, dict):
             return msg
         try:
-            payload = json.loads(msg)
-        except (TypeError, ValueError):
+            payload = decode_json(msg)
+        except (TypeError, ValueError, RecursionError):
             return None
         return payload if isinstance(payload, dict) else None
 
@@ -216,13 +243,23 @@ class ControllableSync(Sync):
     def get_watched_entity_ids(self) -> list[str]:
         return [self._entity_id]
 
-    def resolve_msg(self, msg: Any):
-        """Resolve a message received from Bemfa service."""
+    def resolve_msg(self, msg: Any, channel: str | None = None) -> bool:
+        """Return whether a recognized control merits a state refresh."""
         state = self._hass.states.get(self._entity_id)
-        if state is None:
-            return
-
-        self._resolve_json_msg(msg, state.attributes)
+        if self._stopped or state is None or state.state == STATE_UNAVAILABLE:
+            return False
+        payload = self._parse_json_payload(msg)
+        if not payload:
+            return False
+        if channel == "action":
+            if self._entity_id.startswith(("scene.", "script.")):
+                if payload.get("on") is not True:
+                    return False
+            elif "pause" not in payload:
+                return False
+        elif channel == "property" and "pause" in payload:
+            return False
+        return self._resolve_json_msg(payload, state.attributes, channel=channel)
 
     def _resolve_on_off(
         self, on: bool, attributes: Mapping[str, Any]
@@ -235,23 +272,25 @@ class ControllableSync(Sync):
         return (domain, service, {})
 
     def _resolve_json_msg(
-        self, msg: Any, attributes: ReadOnlyDict[Mapping[str, Any]]
+        self,
+        msg: Any,
+        attributes: ReadOnlyDict[Mapping[str, Any]],
+        *,
+        channel: str | None = None,
     ) -> bool:
-        if isinstance(msg, dict):
-            payload = msg
-        else:
-            try:
-                payload = json.loads(msg)
-            except (TypeError, ValueError):
-                return False
-
-        if not isinstance(payload, dict):
+        suffix = self._get_topic_suffix()
+        payload = _validated_control(
+            suffix,
+            self._parse_json_payload(msg),
+            attributes,
+            self._hass,
+            legacy=channel is None,
+        )
+        if not payload:
             return False
 
-        suffix = self._get_topic_suffix()
-        if suffix in (TopicSuffix.OUTLET, TopicSuffix.SWITCH, TopicSuffix.TV):
-            on = payload.get("on", True)
-            domain, service, data = self._resolve_on_off(on, attributes)
+        if suffix in (TopicSuffix.OUTLET, TopicSuffix.SWITCH):
+            domain, service, data = self._resolve_on_off(payload["on"], attributes)
             self._async_call_service(domain, service, data)
             return True
 
@@ -264,42 +303,73 @@ class ControllableSync(Sync):
             )
             from homeassistant.const import SERVICE_TURN_OFF, SERVICE_TURN_ON
 
-            if payload.get("on", True) is False:
+            if payload.get("on") is False:
                 self._async_call_service(DOMAIN, SERVICE_TURN_OFF, {})
                 return True
+            modes = attributes.get("supported_color_modes")
+            if modes is not None:
+                from homeassistant.components.light import (
+                    brightness_supported,
+                    color_supported,
+                    color_temp_supported,
+                )
+
+                if (
+                    ("bri" in payload and not brightness_supported(modes))
+                    or ("tv" in payload and not color_temp_supported(modes))
+                    or ("r" in payload and not color_supported(modes))
+                ):
+                    return False
             data: dict[str, Any] = {}
             if "bri" in payload:
-                data[ATTR_BRIGHTNESS_PCT] = _to_int(payload["bri"])
+                data[ATTR_BRIGHTNESS_PCT] = payload["bri"]
             if "tv" in payload:
-                data[ATTR_COLOR_TEMP_KELVIN] = _to_int(payload["tv"])
+                data[ATTR_COLOR_TEMP_KELVIN] = payload["tv"]
             if all(key in payload for key in ("r", "g", "b")):
-                data[ATTR_RGB_COLOR] = [
-                    _to_int(payload["r"]),
-                    _to_int(payload["g"]),
-                    _to_int(payload["b"]),
-                ]
+                data[ATTR_RGB_COLOR] = [payload[k] for k in ("r", "g", "b")]
             self._async_call_service(DOMAIN, SERVICE_TURN_ON, data)
             return True
 
         if suffix == TopicSuffix.FAN:
             from homeassistant.components.fan import (
+                ATTR_OSCILLATING,
                 ATTR_PERCENTAGE,
                 ATTR_PERCENTAGE_STEP,
                 DOMAIN,
+                SERVICE_OSCILLATE,
                 SERVICE_SET_PERCENTAGE,
+                FanEntityFeature,
             )
             from homeassistant.const import SERVICE_TURN_OFF, SERVICE_TURN_ON
 
-            if payload.get("on", True) is False:
+            if payload.get("on") is False:
                 self._async_call_service(DOMAIN, SERVICE_TURN_OFF, {})
                 return True
-            if "v" in payload and ATTR_PERCENTAGE_STEP in attributes:
-                percentage = min(max(_to_int(payload["v"]), 1) * attributes[ATTR_PERCENTAGE_STEP], 100)
-                self._async_call_service(
-                    DOMAIN, SERVICE_SET_PERCENTAGE, {ATTR_PERCENTAGE: percentage}
+            features = attributes.get("supported_features")
+            calls = []
+            if "v" in payload:
+                if features is not None and not features & FanEntityFeature.SET_SPEED:
+                    return False
+                levels = fan_levels(attributes.get(ATTR_PERCENTAGE_STEP))
+                if payload["v"] > levels:
+                    return False
+                percentage = payload["v"] * 100 // levels
+                calls.append(
+                    (DOMAIN, SERVICE_SET_PERCENTAGE, {ATTR_PERCENTAGE: percentage})
                 )
-                return True
-            self._async_call_service(DOMAIN, SERVICE_TURN_ON, {})
+            elif payload.get("on"):
+                calls.append((DOMAIN, SERVICE_TURN_ON, {}))
+            if "l2r" in payload:
+                if not features or not features & FanEntityFeature.OSCILLATE:
+                    return False
+                calls.append(
+                    (
+                        DOMAIN,
+                        SERVICE_OSCILLATE,
+                        {ATTR_OSCILLATING: bool(payload["l2r"])},
+                    )
+                )
+            self._async_call_services_sequential(calls)
             return True
 
         if suffix == TopicSuffix.COVER:
@@ -314,18 +384,42 @@ class ControllableSync(Sync):
                 SERVICE_SET_COVER_POSITION,
             )
 
+            if "pause" in payload:
+                from homeassistant.components.cover import CoverEntityFeature
+                from homeassistant.const import (
+                    ATTR_SUPPORTED_FEATURES,
+                    SERVICE_STOP_COVER,
+                )
+
+                if (
+                    not attributes.get(ATTR_SUPPORTED_FEATURES, 0)
+                    & CoverEntityFeature.STOP
+                ):
+                    return False
+                self._async_call_service(DOMAIN, SERVICE_STOP_COVER, {})
+                return True
             if payload.get("on") is False:
                 self._async_call_service(DOMAIN, SERVICE_CLOSE_COVER, {})
                 return True
 
             # Bemfa may echo the reported position in v for an open command.
             if "v" in payload:
-                target = _to_int(payload["v"])
+                target = payload["v"]
                 current = attributes.get(ATTR_CURRENT_POSITION)
-                if current is None or target != _to_int(current):
+                if current is None or target != current:
+                    if "supported_features" in attributes:
+                        from homeassistant.components.cover import CoverEntityFeature
+
+                        if (
+                            not attributes["supported_features"]
+                            & CoverEntityFeature.SET_POSITION
+                        ):
+                            return False
                     self._async_call_service(
                         DOMAIN, SERVICE_SET_COVER_POSITION, {ATTR_POSITION: target}
                     )
+                    return True
+                if "on" not in payload or channel == "property":
                     return True
 
             self._async_call_service(DOMAIN, SERVICE_OPEN_COVER, {})
@@ -340,75 +434,121 @@ class ControllableSync(Sync):
                 ATTR_PRESET_MODES,
                 ATTR_SWING_MODE,
                 DOMAIN,
-                HVACMode,
                 SERVICE_SET_FAN_MODE,
                 SERVICE_SET_HVAC_MODE,
                 SERVICE_SET_PRESET_MODE,
                 SERVICE_SET_SWING_MODE,
                 SERVICE_SET_TEMPERATURE,
+                ClimateEntityFeature,
+                HVACMode,
             )
-            from homeassistant.const import ATTR_TEMPERATURE, SERVICE_TURN_OFF, SERVICE_TURN_ON
+            from homeassistant.const import (
+                ATTR_TEMPERATURE,
+                SERVICE_TURN_OFF,
+                SERVICE_TURN_ON,
+            )
 
-            if payload.get("on", True) is False:
+            if payload.get("on") is False:
                 self._async_call_service(DOMAIN, SERVICE_TURN_OFF, {})
                 return True
 
-            calls: list[tuple[str, str, dict[str, Any]]] = []
+            calls = []
             current_state = self._hass.states.get(self._entity_id)
             current_hvac = current_state.state if current_state else None
-
+            features = attributes.get("supported_features")
+            if (
+                "t" in payload
+                and features is not None
+                and not features & ClimateEntityFeature.TARGET_TEMPERATURE
+            ):
+                return False
             if "mode" in payload:
-                mode = _to_int(payload["mode"])
+                mode = payload["mode"]
                 hvac_mode = _climate_hvac_mode(mode)
                 if hvac_mode is not None:
+                    if "hvac_modes" in attributes and hvac_mode not in (
+                        attributes["hvac_modes"] or []
+                    ):
+                        return False
                     if current_hvac != hvac_mode:
-                        calls.append((DOMAIN, SERVICE_SET_HVAC_MODE, {ATTR_HVAC_MODE: hvac_mode}))
-                elif preset_mode := _climate_preset_mode(
-                    mode, attributes.get(ATTR_PRESET_MODES, [])
-                ):
-                    if attributes.get(ATTR_PRESET_MODE) != preset_mode:
-                        calls.append((DOMAIN, SERVICE_SET_PRESET_MODE, {"preset_mode": preset_mode}))
-            elif payload.get("on") is True:
-                if current_hvac == HVACMode.OFF:
-                    calls.append((DOMAIN, SERVICE_TURN_ON, {}))
+                        calls.append(
+                            (DOMAIN, SERVICE_SET_HVAC_MODE, {ATTR_HVAC_MODE: hvac_mode})
+                        )
+                else:
+                    preset = _climate_preset_mode(
+                        mode, attributes.get(ATTR_PRESET_MODES) or []
+                    )
+                    if preset is None or (
+                        features is not None
+                        and not features & ClimateEntityFeature.PRESET_MODE
+                    ):
+                        return False
+                    if payload.get("on") and current_hvac == HVACMode.OFF:
+                        calls.append((DOMAIN, SERVICE_TURN_ON, {}))
+                    if calls or attributes.get(ATTR_PRESET_MODE) != preset:
+                        calls.append(
+                            (
+                                DOMAIN,
+                                SERVICE_SET_PRESET_MODE,
+                                {ATTR_PRESET_MODE: preset},
+                            )
+                        )
+            elif payload.get("on") and current_hvac == HVACMode.OFF:
+                calls.append((DOMAIN, SERVICE_TURN_ON, {}))
 
-            if "t" in payload:
-                target_temp = _to_int(payload["t"])
-                if attributes.get(ATTR_TEMPERATURE) != target_temp:
-                    calls.append((DOMAIN, SERVICE_SET_TEMPERATURE, {ATTR_TEMPERATURE: target_temp}))
+            # Turning on or changing modes may reset settings. Compare with the
+            # old state only when the command leaves power and mode unchanged.
+            transition = bool(calls)
+            if "t" in payload and (
+                transition or attributes.get(ATTR_TEMPERATURE) != payload["t"]
+            ):
+                calls.append(
+                    (DOMAIN, SERVICE_SET_TEMPERATURE, {ATTR_TEMPERATURE: payload["t"]})
+                )
 
             if "fan" in payload or "v" in payload:
-                fan_value = _to_int(payload.get("fan", payload.get("v")))
-                current_fan_value = self._current_climate_fan_value(attributes)
-                if fan_value != current_fan_value:
-                    fan_mode = _climate_fan_mode(
-                        fan_value,
-                        self._config,
-                        attributes.get(ATTR_FAN_MODES, []),
+                if (
+                    features is not None
+                    and not features & ClimateEntityFeature.FAN_MODE
+                ):
+                    return False
+                fan_modes = attributes.get(ATTR_FAN_MODES) or []
+                fan_mode = _climate_fan_mode(
+                    payload.get("fan", payload.get("v")), self._config, fan_modes
+                )
+                if not fan_mode or (fan_modes and fan_mode not in fan_modes):
+                    return False
+                if transition or attributes.get(ATTR_FAN_MODE) != fan_mode:
+                    calls.append(
+                        (DOMAIN, SERVICE_SET_FAN_MODE, {ATTR_FAN_MODE: fan_mode})
                     )
-                    if fan_mode is not None and attributes.get(ATTR_FAN_MODE) != fan_mode:
-                        calls.append((DOMAIN, SERVICE_SET_FAN_MODE, {"fan_mode": fan_mode}))
 
             if "l2r" in payload or "u2d" in payload:
-                current_l2r, current_u2d = _climate_current_swing_axes(
+                if (
+                    features is not None
+                    and not features & ClimateEntityFeature.SWING_MODE
+                ):
+                    return False
+                current = _climate_current_swing_axes(
                     self._config, attributes.get(ATTR_SWING_MODE)
                 )
-                swing_value = (
-                    _payload_swing_axis_value(payload["l2r"])
-                    if "l2r" in payload
-                    else current_l2r,
-                    _payload_swing_axis_value(payload["u2d"])
-                    if "u2d" in payload
-                    else current_u2d,
+                if current is None and not {"l2r", "u2d"} <= payload.keys():
+                    return False
+                horizontal, vertical = current or (0, 0)
+                axes = (
+                    int(bool(payload.get("l2r", horizontal))),
+                    int(bool(payload.get("u2d", vertical))),
                 )
-                swing_mode = _climate_config_value(
-                    self._config,
-                    CLIMATE_SWING_CONFIG_KEYS,
-                    swing_value,
-                    CLIMATE_SWING_VALUES,
-                )
-                if swing_mode is not None:
-                    calls.append((DOMAIN, SERVICE_SET_SWING_MODE, {ATTR_SWING_MODE: swing_mode}))
+                swing_mode = _climate_swing_mode(self._config, axes)
+                supported = attributes.get("swing_modes")
+                if supported is None:
+                    supported = [self._config.get(k) for k in CLIMATE_SWING_CONFIG_KEYS]
+                if not swing_mode or swing_mode not in supported:
+                    return False
+                if transition or current != axes:
+                    calls.append(
+                        (DOMAIN, SERVICE_SET_SWING_MODE, {ATTR_SWING_MODE: swing_mode})
+                    )
 
             if calls:
                 self._async_call_services_sequential(calls)
@@ -420,58 +560,97 @@ class ControllableSync(Sync):
                 DOMAIN,
                 SERVICE_SET_OPERATION_MODE,
                 SERVICE_SET_TEMPERATURE,
+                WaterHeaterEntityFeature,
             )
-            from homeassistant.const import ATTR_TEMPERATURE, SERVICE_TURN_OFF, SERVICE_TURN_ON, STATE_OFF
+            from homeassistant.const import (
+                ATTR_TEMPERATURE,
+                SERVICE_TURN_ON,
+                STATE_OFF,
+            )
 
-            if payload.get("on", True) is False:
-                self._async_call_service(DOMAIN, SERVICE_TURN_OFF, {})
-                return True
-
-            calls: list[tuple[str, str, dict[str, Any]]] = []
+            power_off = payload.get("on") is False
+            calls = []
             current_state = self._hass.states.get(self._entity_id)
-            current_state_val = current_state.state if current_state else None
-
-            if "on" in payload and len(payload) == 1:
-                if current_state_val == STATE_OFF:
-                    calls.append((DOMAIN, SERVICE_TURN_ON, {}))
-            if "t" in payload:
-                target_temp = _to_int(payload["t"])
-                if attributes.get(ATTR_TEMPERATURE) != target_temp:
-                    calls.append((DOMAIN, SERVICE_SET_TEMPERATURE, {ATTR_TEMPERATURE: target_temp}))
-            if "mode" in payload:
+            features = attributes.get("supported_features")
+            power_on = (
+                payload.get("on") and current_state and current_state.state == STATE_OFF
+            )
+            if features is not None:
+                if (
+                    power_on or power_off
+                ) and not features & WaterHeaterEntityFeature.ON_OFF:
+                    return False
+                if (
+                    "t" in payload
+                    and not features & WaterHeaterEntityFeature.TARGET_TEMPERATURE
+                ):
+                    return False
+            if power_on:
+                calls.append((DOMAIN, SERVICE_TURN_ON, {}))
+            if "t" in payload and (
+                calls or attributes.get(ATTR_TEMPERATURE) != payload["t"]
+            ):
+                calls.append(
+                    (DOMAIN, SERVICE_SET_TEMPERATURE, {ATTR_TEMPERATURE: payload["t"]})
+                )
+            if "mode" in payload and not power_off:
                 target_mode = str(payload["mode"])
+                if target_mode not in (attributes.get("operation_list") or []):
+                    return False
                 if attributes.get(ATTR_OPERATION_MODE) != target_mode:
-                    calls.append((DOMAIN, SERVICE_SET_OPERATION_MODE, {ATTR_OPERATION_MODE: target_mode}))
+                    calls.append(
+                        (
+                            DOMAIN,
+                            SERVICE_SET_OPERATION_MODE,
+                            {ATTR_OPERATION_MODE: target_mode},
+                        )
+                    )
 
-            if calls:
+            if power_off:
+                # Setting a target may wake the heater. Finish with power off,
+                # including when the entity rejects the target at runtime.
+                self._async_call_services_sequential(calls, turn_off_after=DOMAIN)
+            elif calls:
                 self._async_call_services_sequential(calls)
             return True
 
         if suffix == TopicSuffix.AIR_PURIFIER:
             from homeassistant.components.fan import (
+                ATTR_PERCENTAGE,
                 DOMAIN,
+                SERVICE_SET_PERCENTAGE,
                 SERVICE_SET_PRESET_MODE,
+                FanEntityFeature,
             )
             from homeassistant.const import SERVICE_TURN_OFF, SERVICE_TURN_ON
 
-            if payload.get("on", True) is False:
+            if payload.get("on") is False:
                 self._async_call_service(DOMAIN, SERVICE_TURN_OFF, {})
                 return True
-            if "mode" in payload:
+            if "p" in payload:
+                features = attributes.get("supported_features")
+                if features is not None and not features & FanEntityFeature.SET_SPEED:
+                    return False
+                # HA requires an integer. Do not round a nonzero speed to stop.
+                percentage = (
+                    max(1, math.floor(payload["p"] + 0.5)) if payload["p"] else 0
+                )
                 self._async_call_service(
-                    DOMAIN, SERVICE_SET_PRESET_MODE, {"preset_mode": str(payload["mode"])}
+                    DOMAIN, SERVICE_SET_PERCENTAGE, {ATTR_PERCENTAGE: percentage}
+                )
+                return True
+            if "mode" in payload:
+                target_mode = str(payload["mode"])
+                if target_mode not in (attributes.get("preset_modes") or []):
+                    return False
+                self._async_call_service(
+                    DOMAIN, SERVICE_SET_PRESET_MODE, {"preset_mode": target_mode}
                 )
                 return True
             self._async_call_service(DOMAIN, SERVICE_TURN_ON, {})
             return True
 
         return False
-
-    def _current_climate_fan_value(self, attributes: Mapping[str, Any]) -> int | None:
-        """Return the Bemfa fan numeric value we'd currently report."""
-        payload = self._generate_msg_payload()
-        fan = payload.get("fan")
-        return _to_int(fan) if fan is not None else None
 
     def _async_call_service(
         self, domain: str, service: str, data: dict[str, Any]
@@ -489,21 +668,33 @@ class ControllableSync(Sync):
         )
 
     def _async_call_services_sequential(
-        self, calls: list[tuple[str, str, dict[str, Any]]]
+        self,
+        calls: list[tuple[str, str, dict[str, Any]]],
+        *,
+        turn_off_after: str | None = None,
     ) -> None:
         """Execute a list of (domain, service, data) calls sequentially in order."""
         if self._stopped:
             return
 
         async def _run() -> None:
-            for domain, service, data in calls:
-                data[ATTR_ENTITY_ID] = self._entity_id
-                await self._hass.services.async_call(
-                    domain=domain,
-                    service=service,
-                    service_data=data,
-                    blocking=True,
-                )
+            try:
+                for domain, service, data in calls:
+                    await self._hass.services.async_call(
+                        domain=domain,
+                        service=service,
+                        service_data={ATTR_ENTITY_ID: self._entity_id, **data},
+                        blocking=True,
+                    )
+            finally:
+                if turn_off_after and not self._stopped:
+                    await self._hass.services.async_call(
+                        domain=turn_off_after,
+                        service="turn_off",
+                        service_data={ATTR_ENTITY_ID: self._entity_id},
+                        blocking=True,
+                    )
+
         self._create_control_task(_run())
 
     def _create_control_task(self, coro: Coroutine[Any, Any, None]) -> None:
@@ -511,50 +702,170 @@ class ControllableSync(Sync):
 
         task = self._hass.async_create_task(coro)
         self._control_tasks.add(task)
-        task.add_done_callback(self._control_tasks.discard)
+        task.add_done_callback(self._control_done)
+
+    def _control_done(self, task: asyncio.Task[None]) -> None:
+        self._control_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()):
+            _LOGGING.warning(
+                "Bemfa service call failed for %s: %s", self._entity_id, error
+            )
 
 
-def _to_int(value: Any) -> int:
-    """Convert JSON scalar values to int for Bemfa payload fields."""
-
-    if isinstance(value, bool):
-        return int(value)
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return round(value)
-    return int(str(value))
-
-
-def _payload_swing_axis_value(value: Any) -> int:
-    return 1 if _to_int(value) != 0 else 0
-
-
-def _climate_config_value(
-    config: dict[str, str],
-    keys: list[str],
-    value: Any,
-    values: list[Any] | None = None,
-) -> str | None:
-    values = list(range(len(keys))) if values is None else values
-    if value not in values:
+def _validated_control(
+    suffix: TopicSuffix,
+    raw: dict[str, Any] | None,
+    attributes: Mapping[str, Any],
+    hass: HomeAssistant,
+    *,
+    legacy: bool,
+) -> dict[str, Any] | None:
+    """Check the entire command before scheduling any services."""
+    if not raw or not raw.keys() <= _CONTROL_FIELDS.get(suffix, set()):
         return None
+    if "on" in raw and not isinstance(raw["on"], bool):
+        return None
+    if "pause" in raw:
+        return raw if len(raw) == 1 and raw["pause"] is True else None
 
-    key = keys[values.index(value)]
-    return config.get(key)
+    payload = raw.copy()
+    for key, value in raw.items():
+        if key == "on":
+            continue
+        if key == "mode" and suffix in (
+            TopicSuffix.AIR_PURIFIER,
+            TopicSuffix.WATER_HEATER,
+        ):
+            if not legacy or type(value) not in (int, str) or not str(value).strip():
+                return None
+            continue
+        # Older clients may send integer fields as decimal strings.
+        if legacy and isinstance(value, str) and len(value) <= 10 and value.isdecimal():
+            value = int(value)
+        if type(value) not in (float, int):
+            return None
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if key == "t":
+            from homeassistant.const import UnitOfTemperature
+            from homeassistant.util.unit_conversion import TemperatureConverter
+
+            if suffix == TopicSuffix.WATER_HEATER and (
+                not 0 <= value <= 100 or round(value, 1) != value
+            ):
+                return None
+            # If an entity omits a bound, keep the original Celsius guard.
+            if ("min_temp" not in attributes and value < 0) or (
+                "max_temp" not in attributes and value > 100
+            ):
+                return None
+            value = round(
+                TemperatureConverter.convert(
+                    value, UnitOfTemperature.CELSIUS, hass.config.units.temperature_unit
+                ),
+                6,
+            )
+            if (
+                not attributes.get("min_temp", -math.inf)
+                <= value
+                <= attributes.get("max_temp", math.inf)
+            ):
+                return None
+        elif key == "p":
+            if not 0 <= value <= 100 or round(value, 1) != value:
+                return None
+        elif isinstance(value, float) and not value.is_integer():
+            return None
+        payload[key] = value if key in ("t", "p") else int(value)
+
+    if suffix == TopicSuffix.LIGHT:
+        if "bri" in payload and not 0 <= payload["bri"] <= 100:
+            return None
+        if {"r", "g", "b"} & payload.keys():
+            if not all(
+                k in payload and 0 <= payload[k] <= 255 for k in ("r", "g", "b")
+            ):
+                return None
+            # The legacy speaker sets tv=0 to indicate RGB.
+            if payload.pop("tv", 0) != 0:
+                return None
+        if "tv" in payload and not (
+            2000 <= payload["tv"] <= 9000
+            and attributes.get("min_color_temp_kelvin", 2000)
+            <= payload["tv"]
+            <= attributes.get("max_color_temp_kelvin", 9000)
+        ):
+            return None
+    if suffix == TopicSuffix.AIR_PURIFIER and ("p" in payload or "v" in payload):
+        if "mode" in payload or ("v" in payload and not 0 <= payload["v"] <= 5):
+            return None
+        if "p" not in payload:
+            payload["p"] = payload["v"] * 20
+        elif "v" in payload and payload["v"] != math.ceil(payload["p"] / 20):
+            return None
+    if suffix == TopicSuffix.FAN and "v" in payload and not 1 <= payload["v"] <= 5:
+        return None
+    if (
+        suffix == TopicSuffix.FAN
+        and "l2r" in payload
+        and payload["l2r"] not in (0, 360)
+    ):
+        return None
+    if suffix == TopicSuffix.COVER and "v" in payload and not 0 <= payload["v"] <= 100:
+        return None
+    if suffix in (TopicSuffix.CLIMATE, TopicSuffix.THERMOSTAT):
+        if "mode" in payload and not 1 <= payload["mode"] <= 7:
+            return None
+        if "fan" in payload and "v" in payload and payload["fan"] != payload["v"]:
+            return None
+        for key in ("fan", "v"):
+            if key in payload and payload[key] not in (0, 1, 2, 3, 4, 5, 7, 8, 9):
+                return None
+        for key in ("l2r", "u2d"):
+            if key in payload and not 0 <= payload[key] <= 360:
+                return None
+    return payload
+
+
+def fan_levels(step: Any) -> int:
+    """Map HA's percentage step onto at most five physical speed levels."""
+    if type(step) not in (float, int) or not 0 < step <= 100:
+        return 0
+    return round(100 / max(step, 20))
+
+
+def temperature_celsius(value: Any, unit: str) -> float | None:
+    """Convert HA's displayed temperature to the unit used by Bemfa."""
+    from homeassistant.const import UnitOfTemperature
+    from homeassistant.util.unit_conversion import TemperatureConverter
+
+    if type(value) not in (float, int) or not math.isfinite(value):
+        return None
+    if unit == UnitOfTemperature.CELSIUS:
+        return value
+    if unit not in (UnitOfTemperature.FAHRENHEIT, UnitOfTemperature.KELVIN):
+        return None
+    return round(
+        TemperatureConverter.convert(value, unit, UnitOfTemperature.CELSIUS), 2
+    )
+
+
+def _climate_swing_mode(config: dict[str, str], axes: tuple[int, int]) -> str:
+    index = CLIMATE_SWING_VALUES.index(axes)
+    return config.get(
+        CLIMATE_SWING_CONFIG_KEYS[index],
+        ("off", "horizontal", "vertical", "both")[index],
+    )
 
 
 def _climate_current_swing_axes(
     config: dict[str, str], current_swing_mode: Any
-) -> tuple[int, int]:
-    if current_swing_mode is None:
-        return (0, 0)
-
-    for key, value in zip(CLIMATE_SWING_CONFIG_KEYS, CLIMATE_SWING_VALUES):
-        if config.get(key) == current_swing_mode:
-            return value
-
-    return (0, 0)
+) -> tuple[int, int] | None:
+    if current_swing_mode is not None:
+        for axes in CLIMATE_SWING_VALUES:
+            if _climate_swing_mode(config, axes) == current_swing_mode:
+                return axes
+    return None
 
 
 def _climate_supported_modes() -> list[Any]:
@@ -591,18 +902,7 @@ def _climate_preset_mode(mode: int, preset_modes: list[str]) -> str | None:
 def _climate_fan_mode(
     speed: int, sync_config: dict[str, str], fan_modes: list[str]
 ) -> str | None:
-    speed_to_config_key = {
-        0: OPTIONS_FAN_SPEED_0_VALUE,
-        1: OPTIONS_FAN_SPEED_1_VALUE,
-        2: OPTIONS_FAN_SPEED_2_VALUE,
-        3: OPTIONS_FAN_SPEED_3_VALUE,
-        4: OPTIONS_FAN_SPEED_4_VALUE,
-        5: OPTIONS_FAN_SPEED_5_VALUE,
-        7: OPTIONS_FAN_SPEED_7_VALUE,
-        8: OPTIONS_FAN_SPEED_8_VALUE,
-        9: OPTIONS_FAN_SPEED_9_VALUE,
-    }
-    key = speed_to_config_key.get(speed)
+    key = CLIMATE_FAN_CONFIG_KEYS.get(speed)
     if key is None:
         return None
     if key in sync_config:
@@ -610,17 +910,30 @@ def _climate_fan_mode(
 
     if not fan_modes:
         return None
+    auto_names = ("auto", "自动", "自动风", "automatic")
     if speed == 0:
-        return _first_matching_mode(fan_modes, ("auto", "自动"))
+        return _first_matching_mode(fan_modes, auto_names)
     if speed == 7:
         return _first_matching_mode(fan_modes, ("low", "低", "低风", "一档"))
     if speed == 8:
-        return _first_matching_mode(fan_modes, ("medium", "med", "mid", "中", "中风", "二档"))
+        return _first_matching_mode(
+            fan_modes, ("medium", "med", "mid", "中", "中风", "二档")
+        )
     if speed == 9:
         return _first_matching_mode(fan_modes, ("high", "高", "高风", "三档"))
 
-    index = min(speed - 1, len(fan_modes) - 1)
-    return fan_modes[index]
+    manual = [
+        mode
+        for mode in fan_modes
+        if str(mode).lower() not in auto_names
+        and mode != sync_config.get(OPTIONS_FAN_SPEED_0_VALUE)
+    ]
+    if 1 <= speed <= len(manual):
+        return manual[speed - 1]
+    # Some voice clients use 4 for high even on three-speed devices.
+    if speed in (4, 5):
+        return _first_matching_mode(manual, ("high", "高", "高风", "三档"))
+    return None
 
 
 def _first_matching_mode(modes: list[str], names: tuple[str, ...]) -> str | None:

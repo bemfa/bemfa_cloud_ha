@@ -1,13 +1,14 @@
 """Support for bemfa service."""
+
 from __future__ import annotations
 
 from typing import Any
-from homeassistant.components.cover import ATTR_CURRENT_POSITION, DOMAIN
 
-from homeassistant.const import STATE_OPEN
+from homeassistant.components.cover import ATTR_CURRENT_POSITION, DOMAIN
+from homeassistant.const import STATE_CLOSED
+
 from .const import TopicSuffix
-from .utils import has_key
-from .sync import SYNC_TYPES, ControllableSync, UNPUBLISHABLE_STATES
+from .sync import SYNC_TYPES, UNPUBLISHABLE_STATES, ControllableSync
 
 
 @SYNC_TYPES.register("cover")
@@ -31,13 +32,11 @@ class Cover(ControllableSync):
         if state is None or state.state in UNPUBLISHABLE_STATES:
             return {}
 
-        attributes = state.attributes
-        if has_key(attributes, ATTR_CURRENT_POSITION):
-            on = attributes[ATTR_CURRENT_POSITION] != 0
-        else:
-            on = state.state != "closed"
-
-        payload: dict[str, Any] = {"on": on}
-        if has_key(attributes, ATTR_CURRENT_POSITION):
-            payload["v"] = attributes[ATTR_CURRENT_POSITION]
+        position = state.attributes.get(ATTR_CURRENT_POSITION)
+        closed = state.state == STATE_CLOSED
+        payload: dict[str, Any] = {"on": not closed}
+        if type(position) in (int, float) and 0 <= position <= 100:
+            # A closed cover can retain the previous open position.
+            payload["v"] = 0 if closed else round(position)
+            payload["on"] = payload["v"] != 0
         return payload

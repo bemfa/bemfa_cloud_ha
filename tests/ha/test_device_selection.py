@@ -4,10 +4,10 @@ Run with HA installed: python -m unittest discover -s tests/ha -v
 """
 
 import base64
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -19,7 +19,6 @@ from homeassistant.helpers import device_registry, entity_registry
 from custom_components.bemfa_cloud import _async_update_next_step_notification
 from custom_components.bemfa_cloud.config_flow import ConfigFlow, OptionsFlowHandler
 from custom_components.bemfa_cloud.service import BemfaCloudService
-
 
 UID = "0123456789abcdef" * 2
 

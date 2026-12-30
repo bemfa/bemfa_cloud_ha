@@ -1,12 +1,16 @@
 """Support for bemfa service."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
+
 from homeassistant.components.automation import DOMAIN as AUTOMATION_DOMAIN
 from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN
+
 try:
     from homeassistant.components.camera.const import CameraState
+
     _CAMERA_STATE_IDLE = CameraState.IDLE
 except ImportError:
     _CAMERA_STATE_IDLE = "idle"
@@ -14,46 +18,45 @@ from homeassistant.components.group import DOMAIN as GROUP_DOMAIN
 from homeassistant.components.humidifier import DOMAIN as HUMIDIFIER_DOMAIN
 from homeassistant.components.input_boolean import DOMAIN as INPUT_BOOLEAN_DOMAIN
 from homeassistant.components.lock import DOMAIN as LOCK_DOMAIN
-from homeassistant.components.media_player import DOMAIN as MEDIA_PLAYER_DOMAIN
-from homeassistant.components.media_player import (
-    SERVICE_MEDIA_NEXT_TRACK,
-    SERVICE_MEDIA_PREVIOUS_TRACK,
-    SERVICE_VOLUME_DOWN,
-    SERVICE_VOLUME_UP,
-)
 from homeassistant.components.remote import DOMAIN as REMOTE_DOMAIN
 from homeassistant.components.scene import DOMAIN as SCENE_DOMAIN
 from homeassistant.components.script import DOMAIN as SCRIPT_DOMAIN
 from homeassistant.components.siren import DOMAIN as SIREN_DOMAIN
 from homeassistant.components.switch import (
     DOMAIN as SWITCH_DOMAIN,
+)
+from homeassistant.components.switch import (
     SwitchDeviceClass,
 )
 from homeassistant.components.vacuum import (
     DOMAIN as VACUUM_DOMAIN,
+)
+from homeassistant.components.vacuum import (
     SERVICE_RETURN_TO_BASE,
     SERVICE_START,
     SERVICE_STOP,
     VacuumEntityFeature,
 )
+
 try:
     from homeassistant.components.vacuum import VacuumActivity
+
     _VACUUM_CLEANING = VacuumActivity.CLEANING
 except ImportError:
     _VACUUM_CLEANING = "cleaning"
 from homeassistant.const import (
     ATTR_DEVICE_CLASS,
     ATTR_SUPPORTED_FEATURES,
+    SERVICE_LOCK,
     SERVICE_TURN_OFF,
     SERVICE_TURN_ON,
     SERVICE_UNLOCK,
-    SERVICE_LOCK,
     STATE_ON,
-    STATE_PLAYING,
 )
 from homeassistant.core import DOMAIN as HOMEASSISTANT_DOMAIN
+
 from .const import TopicSuffix
-from .sync import SYNC_TYPES, ControllableSync, UNPUBLISHABLE_STATES
+from .sync import SYNC_TYPES, UNPUBLISHABLE_STATES, ControllableSync
 
 
 @SYNC_TYPES.register("switch")
@@ -150,45 +153,6 @@ class Outlet(Switch):
         ]
 
 
-@SYNC_TYPES.register("tv")
-class TV(Switch):
-    """Sync a hass media player entity to Bemfa TV device."""
-
-    @staticmethod
-    def get_config_step_id() -> str:
-        return "sync_config_tv"
-
-    @staticmethod
-    def _get_topic_suffix() -> TopicSuffix:
-        return TopicSuffix.TV
-
-    @staticmethod
-    def _supported_domain() -> str:
-        return MEDIA_PLAYER_DOMAIN
-
-    def _is_on(self, state: str, attributes: Mapping[str, Any]) -> bool:
-        return state == STATE_PLAYING
-
-    def resolve_msg(self, msg: Any):
-        command = msg.get("action") if isinstance(msg, dict) else str(msg)
-        command_map = {
-            "volup": SERVICE_VOLUME_UP,
-            "volume_up": SERVICE_VOLUME_UP,
-            "voldown": SERVICE_VOLUME_DOWN,
-            "volume_down": SERVICE_VOLUME_DOWN,
-            "chup": SERVICE_MEDIA_NEXT_TRACK,
-            "next": SERVICE_MEDIA_NEXT_TRACK,
-            "chdown": SERVICE_MEDIA_PREVIOUS_TRACK,
-            "previous": SERVICE_MEDIA_PREVIOUS_TRACK,
-        }
-        service = command_map.get(str(command).lower())
-        if service is not None:
-            self._async_call_service(MEDIA_PLAYER_DOMAIN, service, {})
-            return
-
-        super().resolve_msg(msg)
-
-
 @SYNC_TYPES.register("lock")
 class Lock(Switch):
     """Sync a hass lock entity to bemfa switch device."""
@@ -198,7 +162,7 @@ class Lock(Switch):
         return LOCK_DOMAIN
 
     def _is_on(self, state: str, attributes: Mapping[str, Any]) -> bool:
-        return state != 'locked'
+        return state != "locked"
 
     def _service_names(self) -> tuple[str, str]:
         return (SERVICE_UNLOCK, SERVICE_LOCK)

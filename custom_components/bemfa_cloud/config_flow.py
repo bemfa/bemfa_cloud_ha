@@ -5,20 +5,19 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-from collections import Counter
 import hashlib
 import logging
 import re
 import time
+from collections import Counter
 from typing import Any
 
 import voluptuous as vol
-
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers import entity_registry
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import AbstractOAuth2FlowHandler
 from homeassistant.helpers.selector import (
     SelectOptionDict,
@@ -31,10 +30,10 @@ from .const import (
     AUTH_MODE_KEYS,
     AUTH_MODE_OAUTH,
     AUTH_MODE_WECHAT_SCAN,
+    BEMFA_REGION,
     CONF_AUTH_MODE,
     CONF_REGION,
     CONF_UID,
-    BEMFA_REGION,
     DOMAIN,
     LOGGER,
     OPTIONS_CONFIG,
@@ -541,7 +540,7 @@ class ConfigFlow(AbstractOAuth2FlowHandler, domain=DOMAIN):
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> "OptionsFlowHandler":
+    def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> OptionsFlowHandler:
         """Create the options flow."""
 
         return OptionsFlowHandler(config_entry)

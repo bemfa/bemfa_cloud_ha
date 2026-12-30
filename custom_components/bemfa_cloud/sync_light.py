@@ -1,7 +1,9 @@
 """Support for bemfa service."""
+
 from __future__ import annotations
 
 from typing import Any
+
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
@@ -9,9 +11,9 @@ from homeassistant.components.light import (
     DOMAIN,
 )
 from homeassistant.const import STATE_ON
+
 from .const import TopicSuffix
-from .utils import has_key
-from .sync import SYNC_TYPES, ControllableSync, UNPUBLISHABLE_STATES
+from .sync import SYNC_TYPES, UNPUBLISHABLE_STATES, ControllableSync
 
 
 @SYNC_TYPES.register("light")
@@ -37,12 +39,26 @@ class Light(ControllableSync):
 
         attributes = state.attributes
         payload: dict[str, Any] = {"on": state.state == STATE_ON}
-        if has_key(attributes, ATTR_BRIGHTNESS):
-            payload["bri"] = round(attributes[ATTR_BRIGHTNESS] / 2.55)
-        if has_key(attributes, ATTR_COLOR_TEMP_KELVIN):
-            payload["tv"] = attributes[ATTR_COLOR_TEMP_KELVIN]
-        elif has_key(attributes, ATTR_RGB_COLOR):
-            payload["r"] = attributes[ATTR_RGB_COLOR][0]
-            payload["g"] = attributes[ATTR_RGB_COLOR][1]
-            payload["b"] = attributes[ATTR_RGB_COLOR][2]
+        brightness = attributes.get(ATTR_BRIGHTNESS)
+        if type(brightness) in (float, int) and 0 <= brightness <= 255:
+            payload["bri"] = round(brightness * 100 / 255)
+        # HA may expose both converted RGB and a previous color temperature.
+        mode = attributes.get("color_mode")
+        kelvin = attributes.get(ATTR_COLOR_TEMP_KELVIN)
+        rgb = attributes.get(ATTR_RGB_COLOR)
+        if (
+            mode in (None, "color_temp")
+            and type(kelvin) is int
+            and 2000 <= kelvin <= 9000
+        ):
+            payload["tv"] = kelvin
+        elif (
+            mode in (None, "rgb", "rgbw", "rgbww", "hs", "xy")
+            and isinstance(rgb, (tuple, list))
+            and len(rgb) == 3
+            and all(
+                type(component) is int and 0 <= component <= 255 for component in rgb
+            )
+        ):
+            payload.update(tv=0, r=rgb[0], g=rgb[1], b=rgb[2])
         return payload

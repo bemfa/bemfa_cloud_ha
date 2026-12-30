@@ -1,18 +1,18 @@
 """Support for bemfa service."""
 
-import logging
+import math
 from typing import Any
 
-from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN, SensorDeviceClass
-from homeassistant.const import ATTR_DEVICE_CLASS
+from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
+from homeassistant.components.sensor import SensorDeviceClass
+from homeassistant.const import ATTR_DEVICE_CLASS, ATTR_UNIT_OF_MEASUREMENT
 from homeassistant.core import HomeAssistant
-from .utils import has_key
+
 from .const import (
     TopicSuffix,
 )
-from .sync import SYNC_TYPES, Sync, UNPUBLISHABLE_STATES
-
-_LOGGING = logging.getLogger(__name__)
+from .sync import SYNC_TYPES, UNPUBLISHABLE_STATES, Sync, temperature_celsius
+from .utils import has_key
 
 SENSOR_PAYLOAD_BY_DEVICE_CLASS = {
     SensorDeviceClass.TEMPERATURE: "t",
@@ -57,12 +57,20 @@ class Sensor(Sync):
             return {}
 
         try:
-            value: Any = float(state.state)
-            if value.is_integer():
-                value = int(value)
+            value = float(state.state)
         except ValueError:
-            value = state.state
-        return {payload_name: value}
+            return {}
+        if not math.isfinite(value):
+            return {}
+        if payload_name == "t":
+            unit = state.attributes.get(
+                ATTR_UNIT_OF_MEASUREMENT, self._hass.config.units.temperature_unit
+            )
+            temperature = temperature_celsius(value, unit)
+            return {"t": temperature} if temperature is not None else {}
+        if payload_name == "h" and not 0 <= value <= 100:
+            return {}
+        return {payload_name: int(value) if value.is_integer() else value}
 
     @staticmethod
     def _payload_name(attributes: dict[str, Any]) -> str | None:
